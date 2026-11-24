@@ -32,14 +32,38 @@ Both modes used the same square graph, initial placement and synthetic errors. R
 
 Both approaches selected routes with the same gate counts and depth on this input. The error-weighted route used cleaner links. The estimator ranked the routes in the same order as the simulator, but underestimated the hop-based router's correct-sum rate by about 15 percentage points.
 
-## Run the experiment on Windows
+## G2 baseline compiler
+
+The baseline targets static circuits on a connected, bidirectional coupling map. The pass manager decomposes gates acting on three or more qubits, computes a placement, allocates unused sites as ancillas and routes the resulting physical circuit. The output layout records the final permutation so downstream code can recover the logical qubit order.
+
+**Greedy placement.** Count the two-qubit gates between each pair of logical qubits. Place the busiest logical qubit first, choosing the physical site with the smallest sum of distances to all sites. At each subsequent step, prioritize the logical qubit with the most interactions with placed partners, breaking ties by total interaction count and then circuit wire order. Choose the free site that minimizes the interaction-weighted sum of hop distances to placed partners. Ties favor central sites, then the lower site index.
+
+**Look-ahead routing.** Execute dependency-ready gates until every ready operation is a blocked two-qubit gate. Consider each hardware edge touching a blocked operand. For its hypothetical SWAP, compute the mean operand distance across ready gates plus half the mean distance across the next eight two-qubit interactions found by traversing their DAG descendants breadth-first. Choose the lowest score, breaking ties by edge indices. With the window set to zero only the ready gates contribute. After twice the device width in consecutive SWAPs without executing a gate, route one ready pair along a shortest path to guarantee progress. This deterministic SABRE-style baseline uses forward routing and greedy placement.
+
+**Worked example.** On the line 0–1–2–3 with identity placement, apply CX(1,3) followed by CX(0,1). Looking only at the first gate, SWAP(1,2) wins the tie but separates the second gate's operands. It takes another SWAP to execute that gate. Looking ahead chooses SWAP(2,3), which enables the first gate and keeps the second pair adjacent. With greedy placement enabled, the initial logical-to-physical mapping [2, 1, 3, 0] makes both CX gates legal immediately.
+
+```python
+from qiskit import QuantumCircuit
+from qiskit.transpiler import CouplingMap
+from baseline import baseline_pass_manager
+
+circuit = QuantumCircuit(4)
+circuit.cx(1, 3)
+circuit.cx(0, 1)
+manager = baseline_pass_manager(CouplingMap.from_line(4))
+compiled = manager.run(circuit)
+print(compiled.layout.initial_index_layout(), manager.property_set["routing_swaps"])
+```
+
+## Run the experiments on Windows
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements.txt
 .\.venv\Scripts\python demo.py
+.\.venv\Scripts\python -m unittest -v test_baseline
 ```
 
 The square and ring cases check noiseless unitary equivalence after undoing the final permutation. The half-adder measures carry and sum for each of the four inputs. Each input gets 4,096 noisy shots plus a separate noiseless check. The printed SWAP trace, CX count and depth describe the 1 + 1 circuit. The success count pools the four equally weighted inputs.
 
-The link errors are synthetic. Only CX gates experience simulated noise. Exhaustive simple-path enumeration is suitable for these small examples. The full assignment will also need greedy placement, look-ahead across pending gates, device calibration data, Qiskit baselines and the larger benchmark suite.
+The G1 demo uses synthetic CX errors and enumerates simple paths on small graphs. The G2 tests exercise the greedy placement and look-ahead router, including unitary equivalence on 24 seeded circuits and half-adder measurements with an extra physical site. Upcoming experiments will add calibration-aware scoring to the G2 router and compare it with Qiskit on the full benchmark suite.
