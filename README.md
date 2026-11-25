@@ -55,15 +55,49 @@ compiled = manager.run(circuit)
 print(compiled.layout.initial_index_layout(), manager.property_set["routing_swaps"])
 ```
 
+## G3 calibration-aware routing
+
+Use `baseline_pass_manager(coupling, errors=errors)` with a circuit decomposed to CX and single-qubit gates. Measurements and barriers are supported. Supply one average CX error per undirected link, indexed by its pair of physical sites in ascending order. This model assumes equal errors in both directions.
+
+For a link with error *e*, a CX costs −ln(1 − *e*) and a SWAP costs three times that amount. A reverse shortest-path search precomputes the minimum remaining cost for each pair of operand locations. Adjacent operands incur the cost of their final CX. Separated operands can move along a hardware edge at the cost of a SWAP. For each candidate SWAP, the router adds its immediate cost to the mean remaining cost for ready gates and half the mean for upcoming gates. The distance estimate considers each pair in isolation. The greedy placement, look-ahead window and progress fallback are shared with G2. Adjacent ready gates execute immediately, and the fallback can still choose a shortest-hop route.
+
+### Controlled comparisons
+
+Both modes start with identity placement and apply H to the control followed by a blocked CX. On the synthetic five-site ring, hop scoring uses one SWAP and four native CX gates at 8% error each (71.64% estimated success). Calibration-aware scoring chooses two SWAPs and seven native CX gates at 0.5% error each (96.55%).
+
+On the IBM Manila snapshot, routing CX(1,3) requires one SWAP in either mode. Both routes use the same two links. The calibrated router puts the three-CX SWAP on the cleaner link, increasing estimated success from 94.79% to 95.29%. The four CX link errors come from the May 27, 2024 snapshot, which assigns the same error in both directions on each link. [Versioned IBM Manila calibration](https://github.com/Qiskit/qiskit-ibm-runtime/blob/0.29.0/qiskit_ibm_runtime/fake_provider/backends/manila/props_manila.json)
+
+## G4 benchmark design and results
+
+The benchmark runs one instance each of two-bit modular addition (3 + 3 mod 4), four-qubit QFT on a Fourier state, three-bit QPE for phase 3/8, Deutsch–Jozsa with a balanced parity oracle, and three-qubit Grover search marking 111. The first four have deterministic ideal answers. Two Grover iterations give the marked state with ideal probability 121/128.
+
+The five-qubit Qiskit fake targets reproduce the coupling maps and bidirectional CX errors of Manila and Lima. Only CX gates receive depolarizing noise in Aer. The experiment compares hop and calibrated scoring with the same greedy placement, Qiskit SabreSwap with the same placement and one trial, and the full Qiskit presets at levels 0 through 3. Every method starts from the same U/CX decomposition of each input. The presets retain their own placement and optimization stages. The Lima snapshot was recorded on March 15, 2021. [Versioned IBM Lima calibration](https://github.com/Qiskit/qiskit-ibm-runtime/blob/0.29.0/qiskit_ibm_runtime/fake_provider/backends/lima/props_lima.json)
+
+Three paired seeds (11, 23, 47) and 4,096 shots per run give 210 runs. The custom compiler is deterministic, so its seeds repeat the sampling with a fixed route. The harness checks the full noiseless classical-output distribution against the logical reference before each noisy run. It records target-answer counts, total variation distance from the ideal distribution, estimated success, SWAPs before translation, and final native CX count and depth. The results below weight the ten circuit/device combinations equally.
+
+| Compiler | Mean inserted SWAPs | Mean native CX | Mean depth | Simulated target-answer rate |
+|---|---:|---:|---:|---:|
+| Hop | 4.30 | 26.3 | 43.9 | 77.83% |
+| Calibrated | 3.80 | 24.8 | 44.3 | 79.32% |
+| Same-placement SabreSwap | 3.80 | 24.8 | 44.1 | 78.70% |
+| Qiskit level 0 | 4.37 | 26.5 | 44.8 | 78.14% |
+| Qiskit level 1 | 2.80 | 21.4 | 32.4 | 83.81% |
+| Qiskit level 2 | 2.80 | 18.0 | 30.5 | 85.75% |
+| Qiskit level 3 | 2.80 | 18.0 | 30.5 | 85.90% |
+
+The largest change between custom modes occurred for the Manila adder (77.43% to 85.00%). Four of ten circuit/device combinations yielded equal sampled target-answer rates. The level 2 and 3 presets produced substantially fewer native CX gates. These descriptive results cover small circuits, historical calibrations and CX-only noise. Individual fractions vary with sampling and stochastic compilation. Per-run data are in `benchmark_results.json`.
+
 ## Run the experiments on Windows
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements.txt
 .\.venv\Scripts\python demo.py
-.\.venv\Scripts\python -m unittest -v test_baseline
+.\.venv\Scripts\python calibration_demo.py
+.\.venv\Scripts\python benchmark.py
+.\.venv\Scripts\python -m unittest discover -v
 ```
 
 The square and ring cases check noiseless unitary equivalence after undoing the final permutation. The half-adder measures carry and sum for each of the four inputs. Each input gets 4,096 noisy shots plus a separate noiseless check. The printed SWAP trace, CX count and depth describe the 1 + 1 circuit. The success count pools the four equally weighted inputs.
 
-The G1 demo uses synthetic CX errors and enumerates simple paths on small graphs. The G2 tests exercise the greedy placement and look-ahead router, including unitary equivalence on 24 seeded circuits and half-adder measurements with an extra physical site. Upcoming experiments will add calibration-aware scoring to the G2 router and compare it with Qiskit on the full benchmark suite.
+The G1 demo uses synthetic CX errors and enumerates simple paths on small graphs. The G2 tests check unitary equivalence on 24 seeded circuits and half-adder measurements with an extra physical site. The G3 tests verify the extra-SWAP trade-off, the Manila route choice, calibration validation and full-pass equivalence. G4 covers the wider benchmark suite and comparisons against Qiskit.

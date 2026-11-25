@@ -1,6 +1,8 @@
 """Greedy initial layout and deterministic SABRE-style routing for static circuits."""
 
 from collections import Counter
+from heapq import heapify, heappop, heappush
+from math import log1p
 
 from qiskit.circuit import ControlFlowOp
 from qiskit.circuit.library import SwapGate
@@ -53,18 +55,55 @@ class GreedyLayout(AnalysisPass):
 class LookaheadRouter(TransformationPass):
     """Route dependency-ready gates with front-layer and near-future hop distances."""
 
-    def __init__(self, coupling, window=8):
+    def __init__(self, coupling, window=8, errors=None):
         super().__init__()
         if window < 0:
             raise ValueError("Look-ahead window must be nonnegative.")
         self.coupling = coupling
         self.window = window
+        self.swap_cost = {}
+        self.pair_cost = None
+        if errors is not None:
+            self.pair_cost = self._calibrated_distances(errors)
+
+    def _calibrated_distances(self, errors):
+        """Minimum remaining log cost to bring two operands together and apply CX."""
+        edges = {tuple(sorted(edge)) for edge in self.coupling.get_edges()}
+        if not self.coupling.is_symmetric or set(errors) != edges:
+            raise ValueError("Supply one symmetric CX error per undirected hardware edge.")
+        if any(not 0 <= error < 1 for error in errors.values()):
+            raise ValueError("CX errors must be finite probabilities in [0, 1).")
+        costs = {edge: -log1p(-errors[edge]) for edge in edges}
+        self.swap_cost = {edge: 3 * cost for edge, cost in costs.items()}
+        # Multi-source Dijkstra search backwards from legal CX pairs. Adjacent
+        # states are terminal because the forward router executes a ready CX.
+        queue = [(cost, edge) for edge, cost in costs.items()]
+        heapify(queue)
+        while queue:
+            cost, pair = heappop(queue)
+            if cost != costs[pair]:
+                continue
+            for moving, fixed in (pair, pair[::-1]):
+                for neighbor in self.coupling.neighbors(moving):
+                    if neighbor == fixed:
+                        continue
+                    prior = tuple(sorted((neighbor, fixed)))
+                    if prior in edges:
+                        continue
+                    swap_edge = tuple(sorted((moving, neighbor)))
+                    candidate = cost + self.swap_cost[swap_edge]
+                    if candidate < costs.get(prior, float("inf")):
+                        costs[prior] = candidate
+                        heappush(queue, (candidate, prior))
+        return costs
 
     def run(self, dag):
         n = self.coupling.size()
         if len(dag.qubits) != n or not self.coupling.is_connected():
             raise TranspilerError("Apply layout on a connected device before routing.")
         nodes = list(dag.topological_op_nodes())
+        if self.pair_cost is not None and any(interaction(node) and node.op.name != "cx" for node in nodes):
+            raise TranspilerError("Translate two-qubit gates to CX before calibrated routing.")
         if any(isinstance(node.op, ControlFlowOp) or
                (len(node.qargs) > 2 and node.op.name != "barrier") for node in nodes):
             raise TranspilerError("Route a static circuit with decomposed gates.")
@@ -128,12 +167,15 @@ class LookaheadRouter(TransformationPass):
                 moved = {a: b, b: a}
                 def gap(i):
                     x, y = (position[q] for q in operands[i])
-                    return distance(moved.get(x, x), moved.get(y, y))
+                    x, y = moved.get(x, x), moved.get(y, y)
+                    if self.pair_cost is not None:
+                        return self.pair_cost[tuple(sorted((x, y)))]
+                    return distance(x, y)
 
                 value = sum(gap(i) for i in ready) / len(ready)
                 if future:
                     value += 0.5 * sum(gap(i) for i in future) / len(future)
-                return value, edge
+                return value + self.swap_cost.get(edge, 0), edge
 
             candidates = (edge for edge in edges if active.intersection(edge))
             swap(*min(candidates, key=score))
@@ -146,9 +188,9 @@ class LookaheadRouter(TransformationPass):
         return out
 
 
-def baseline_pass_manager(coupling, window=8):
+def baseline_pass_manager(coupling, window=8, errors=None):
     """Compile onto a connected symmetric device, allocating idle sites as ancillas."""
     if not coupling.is_symmetric:
         raise ValueError("The baseline requires a bidirectional coupling map.")
     return PassManager([Unroll3qOrMore(), GreedyLayout(coupling), FullAncillaAllocation(coupling),
-                        EnlargeWithAncilla(), ApplyLayout(), LookaheadRouter(coupling, window)])
+                        EnlargeWithAncilla(), ApplyLayout(), LookaheadRouter(coupling, window, errors)])
